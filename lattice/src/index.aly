@@ -6,7 +6,7 @@
   - query: query, with, without, of
   - scheduler: Phase, system, Scheduler
   - replication: shared, replicate, Replicator, Share, serdes, preprocess,
-    filter, custom_id, replecs
+    filter, custom_id, OnReplicate, replecs
 ]]
 
 export {
@@ -37,6 +37,7 @@ export {
   preprocess,
   filter,
   custom_id,
+  OnReplicate,
   replecs,
   type Filter,
   type To,

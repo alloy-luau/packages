@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.0
+
+- `Scheduler:wrap(fn)`: puts each system through `fn(system, phase)`, which
+  gives the function to run in its place, so a debugger such as Jabby can
+  time each system or pause it.
+- `Share.Custom`: the id crosses as Reliable, but a client does not write
+  the value. The `OnReplicate` hook of the id gets each value and gives
+  back the value to set, or nil. Set it the way a jecs hook is set:
+  `world:set(ct.Owner, OnReplicate, fn)`. The hook can wait, for example for a
+  player's character. A later value, a removal, or a delete drops a
+  result that still waits.
+
 ## 0.3.1
 
 - The README tells when the queries of jecs fit, and when a game needs `query`

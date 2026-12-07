@@ -45,7 +45,7 @@ import { check_open, type Entity, type Id, type World } from './world'
 --- replecs, which works on a Lattice world as it is.
 export { replecs }
 
---- @type Share 'Reliable' | 'Unreliable' | 'Once' | 'Manual'
+--- @type Share 'Reliable' | 'Unreliable' | 'Once' | 'Custom' | 'Manual'
 --- @within replication
 --- How a shared id replicates:
 ---
@@ -55,12 +55,16 @@ export { replecs }
 --- - `Share.Once`: the id arrives when an entity gets it and goes when
 ---   the entity loses it. A later value stays on the server until
 ---   [Replicator:resend]
+--- - `Share.Custom`: the id crosses as Reliable, but a client does not
+---   write the value. The [replication.OnReplicate] hook of the id gets
+---   it and gives back the value to set. A tag replicates as Reliable
 --- - `Share.Manual`: Lattice replicates nothing by itself. The game
 ---   names each entity and each id with [Replicator:share]
 export enum Share
   Reliable
   Unreliable
   Once
+  Custom
   Manual
 end
 
@@ -152,6 +156,30 @@ local preprocessors: { [Entity]: AnyPreprocessor } = {}
 -- Each id whose `deserialize` can give FAILED.
 local guarded: { [Entity]: boolean } = {}
 
+-- Each `Share.Custom` id. A client gives its value to the id's hook.
+local customized: { [Entity]: boolean } = {}
+
+--- @prop OnReplicate Entity<(entity: Entity, id: Entity, value: any) -> any>
+--- @within replication
+--- @readonly
+--- The hook of a `Share.Custom` id, on a client, set on the id the way
+--- `jecs.OnAdd` is: `world:set(ct.Owner, OnReplicate, fn)`. Each value
+--- that arrives goes to `fn(entity, id, value)`, and the client's world
+--- does not get it. `fn` gives back the value to set, or nil to set
+--- nothing. It runs in its own thread, so it can wait: for a player's
+--- character, or for an Instance to stream in. A later value, a removal
+--- of the id, or a delete of the entity drops the result of a call that
+--- still waits. An error in `fn` shows as a warning. The same idea as
+--- `custom_handler` and `override('changed')` of replecs.
+-- PascalCase, as the hooks of jecs: OnAdd, OnChange, OnRemove.
+@allow(explicit_any, naming_convention)
+export const OnReplicate: Entity<(entity: Entity, id: Entity, value: any) -> any> =
+  jecs.component<<(entity: Entity, id: Entity, value: any) -> any>>()
+
+-- The last number that a custom handler got. Each call gets a new one,
+-- so a result can tell whether a later value or a removal came first.
+local last_turn = 0
+
 -- Each custom id, for the replicator of each side.
 const custom_ids: { CustomId } = {}
 
@@ -201,6 +229,10 @@ export function shared<T>(ids: T, share: Share = Share.Reliable) -> T
 
     if share ~= Share.Manual then
       followed[id] = share
+    end
+
+    if share == Share.Custom then
+      customized[id] = true
     end
   end
 
@@ -395,6 +427,8 @@ export struct Replicator
   }
   -- Each key whose write Lattice does, to skip a value that failed.
   private written: { [Entity]: boolean } = {}
+  -- For each entity and key, the turn of the handler call that waits.
+  private turns: { [Entity]: { [Entity]: number } } = {}
 end
 
 -- The replicator of each side. A game has one side; a test has both.
@@ -412,6 +446,7 @@ impl Replicator
     const net = new Replicator { world = world, server = server, client = client, state = state }
 
     if client ~= nil then
+      net:customize(client)
       net:guard(client)
     end
 
@@ -465,7 +500,7 @@ impl Replicator
   --- @param entity -- The entity that holds the id
   --- @param id -- A shared component, tag, or pair
   --- @param to -- The players that get it. The default is each player of the entity
-  --- @param how -- `Share.Reliable`, the default, `Share.Unreliable`, or `Share.Once`
+  --- @param how -- `Share.Reliable`, the default, `Share.Unreliable`, `Share.Once`, or `Share.Custom`, which crosses as Reliable
   --- @error string -- When `how` is `Share.Manual`, or `Share.Once` for a pair
   function share<T>(
     self,
@@ -477,7 +512,7 @@ impl Replicator
     const server = self:serving('share')
     const held = (id :: unknown) :: Entity
     const players = players_of(to)
-    assert(how ~= Share.Manual, 'lattice: share() takes Reliable, Unreliable, or Once')
+    assert(how ~= Share.Manual, 'lattice: share() takes Reliable, Unreliable, Once, or Custom')
 
     if jecs.IS_PAIR(held) then
       assert(how ~= Share.Once, 'lattice: a pair has no Share.Once')
@@ -1047,6 +1082,84 @@ impl Replicator
     end
   end
 
+  -- Takes the write of each `Share.Custom` id, on a client, and gives
+  -- each value to the OnReplicate hook of the id. A removal drops a
+  -- result that waits.
+  @allow(explicit_any)
+  private function customize(self, client: replecs.Client) -> ()
+    const world = self.world
+    const replaced = self.replaced.changed
+
+    for id in customized do
+      -- A tag has no value to give, so it replicates as Reliable.
+      if not world:has(id, jecs.Component) then
+        continue
+      end
+
+      for _, key in keys_of(world, id, 'changed') do
+        self.written[key] = true;
+
+        (client :: any):override(
+          'changed',
+          key,
+          function(entity: Entity, held: Entity, value: any) -> ()
+            if value ~= FAILED and replaced[key] == nil then
+              self:hand_over(id, entity, held, value)
+            end
+          end
+        )
+      end
+
+      self:removed(id, function(entity: Entity, held: Entity) -> ()
+        local waiting = self.turns[entity]
+
+        if waiting ~= nil then
+          waiting[held] = nil
+        end
+      end)
+    end
+  end
+
+  -- Runs the OnReplicate hook of a custom id in its own thread, and sets what it
+  -- gives back unless a later value or a removal came first.
+  @allow(explicit_any)
+  private function hand_over(self, id: Entity, entity: Entity, held: Entity, value: unknown) -> ()
+    -- The hook is read at each value, so a game can set it or change it
+    -- at any time, as with a hook of jecs.
+    const handle = self.world:get(id, OnReplicate)
+
+    if handle == nil then
+      warn(
+        `lattice: {name_of(id)} is Share.Custom and has no OnReplicate hook; set one on the client`
+      )
+      return
+    end
+
+    local waiting = self.turns[entity] ?? {}
+    self.turns[entity] = waiting
+    last_turn += 1
+    const turn = last_turn
+    waiting[held] = turn
+
+    task.spawn(function() -> ()
+      const result = attempt(`the OnReplicate hook of {name_of(id)}`, handle, entity, held, value)
+
+      if waiting[held] ~= turn then
+        return
+      end
+
+      waiting[held] = nil
+
+      if next(waiting) == nil and self.turns[entity] == waiting then
+        self.turns[entity] = nil
+      end
+
+      if result ~= nil and result ~= FAILED and self.world:contains(entity) then
+        self.world:set(entity, held :: Entity<any>, result)
+      end
+    end)
+  end
+
   -- Takes the write of each guarded id, on a client, so a value that
   -- failed to deserialize changes nothing.
   @allow(explicit_any)
@@ -1523,6 +1636,7 @@ namespace ReplicationTests
 
   const fast = shared({ Aim = component<<Vector3>>('Aim') }, Share.Unreliable)
   const once = shared({ Title = component<<string>>('Title') }, Share.Once)
+  const custom = shared({ Rank = component<<number>>('Rank') }, Share.Custom)
 
   const manual = shared(
     {
@@ -2154,7 +2268,7 @@ namespace ReplicationTests
     $expect(|| mine:track(mine.world:entity())):toThrow('track() works on the server only')
 
     $expect(|| net:share(net.world:entity(), ct.Health, nil, Share.Manual)):toThrow(
-      'takes Reliable, Unreliable, or Once'
+      'takes Reliable, Unreliable, Once, or Custom'
     )
 
     $expect(
@@ -3068,6 +3182,63 @@ namespace ReplicationTests
     $assert(kept)
     $assert(client:contains(found))
     $assert_eq(mine:server_entity(found), nil)
+  end
+
+  --- A Share.Custom value goes to the OnReplicate hook of the id, and the
+  --- world gets what the hook gives back, when it gives it. A later value or a
+  --- removal drops a result that still waits.
+  public function a_custom_id_sets_what_its_handler_gives() -> ()
+    const net, join = link()
+    const server = net.world
+    const mine = join()
+    const client = mine.world
+    const waiting: { thread } = {}
+
+    client:set(
+      custom.Rank,
+      OnReplicate,
+      function(_entity: Entity, _id: Entity, rank: number) -> number?
+        if rank < 0 then
+          return nil
+        end
+
+        if rank >= 100 then
+          table.insert(waiting, coroutine.running())
+          coroutine.yield()
+        end
+
+        return rank * 2
+      end
+    )
+
+    const dummy = server:entity()
+    server:set(dummy, ct.Health, 1)
+    server:set(dummy, custom.Rank, 5)
+    send()
+    const found = only(client, ct.Health)
+    $assert_eq(client:get(found, custom.Rank), 10)
+
+    -- nil sets nothing.
+    server:set(dummy, custom.Rank, -1)
+    send()
+    $assert_eq(client:get(found, custom.Rank), 10)
+
+    -- A later value wins over a call that waits.
+    server:set(dummy, custom.Rank, 100)
+    send()
+    server:set(dummy, custom.Rank, 7)
+    send()
+    $assert_eq(client:get(found, custom.Rank), 14)
+    coroutine.resume(waiting[1])
+    $assert_eq(client:get(found, custom.Rank), 14)
+
+    -- A removal wins over a call that waits.
+    server:set(dummy, custom.Rank, 200)
+    send()
+    server:remove(dummy, custom.Rank)
+    send()
+    coroutine.resume(waiting[2])
+    $assert(not client:has(found, custom.Rank))
   end
 
   --- The client binds its own entity to an entity of the server before

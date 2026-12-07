@@ -210,6 +210,23 @@ impl Scheduler
     return self
   end
 
+  --- Puts each system through `wrap`, which gives the function to run in
+  --- its place. A debugger or a profiler wraps the systems this way, to
+  --- time each one or to pause it. Call it after the systems are added.
+  --- @method wrap
+  --- @within Scheduler
+  --- @param wrap -- Takes a system and its phase, and gives the function to run
+  --- @return Scheduler -- The same scheduler, so the calls can chain
+  function wrap(self, wrap: (System, string) -> System) -> Scheduler
+    for phase, systems in self.systems do
+      for index, run in systems do
+        systems[index] = wrap(run, phase)
+      end
+    end
+
+    return self
+  end
+
   --- Runs the systems of one phase by hand. An error stops the run and
   --- goes to the caller, as a test wants.
   --- @method run
