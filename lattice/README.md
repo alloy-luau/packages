@@ -39,7 +39,7 @@ Add Lattice to the game's `ember.toml`, then run `embr install`:
 
 ```toml
 [dependencies]
-lattice = { name = "alloy/lattice", version = "^0.3.0" }
+lattice = { name = "alloy/lattice", version = "^0.4.0" }
 ```
 
 Mount the packages folder in `alloy.toml`:
@@ -255,6 +255,24 @@ new Scheduler(world()):add(table.unpack(systems)):start()
 - `step(dt)` runs one frame by hand: Startup on the first call, then
   PreSimulation, Simulation, PostSimulation, and Render. `run(phase, dt)` runs
   one phase. Both need no RunService, and an error goes to the caller.
+- `wrap(fn)` puts each system through `fn(system, phase)`, which gives the
+  function to run in its place. A debugger or a profiler wraps the systems
+  this way, to time each one or to pause it. Call it after `add` and before
+  `start`: a system that comes later is not wrapped.
+
+```aly
+import { Scheduler, world, type System, type World } from '@packages/lattice'
+
+const scheduler = new Scheduler(world())
+
+scheduler:wrap(function(run: System, phase: string)
+  return function(w: World, dt: number)
+    const start = os.clock()
+    run(w, dt)
+    print(phase, os.clock() - start)
+  end
+end)
+```
 
 ## Phases of the game
 
@@ -415,6 +433,7 @@ writes no system and no remote for this.
 | `Share.Reliable` | Each change arrives, in order. The default. |
 | `Share.Unreliable` | The server sends the value at each interval, and a value can get lost. A tag and a pair replicate as Reliable. |
 | `Share.Once` | The id arrives when an entity gets it, and goes when the entity loses it. A later value stays on the server until `resend`. |
+| `Share.Custom` | The id crosses as Reliable, but a client does not write the value. The `OnReplicate` hook of the id gets it and gives back the value to set. "Custom replication" shows it. |
 | `Share.Manual` | Lattice replicates nothing by itself. The game names each entity and each id with `share`. |
 
 ```aly
@@ -717,6 +736,34 @@ Each hook gives back a function that stops it.
 A plain hook beside an override of the same id still runs. When the override
 stops, the client writes again.
 
+### A value that a client makes ready
+
+A `Share.Custom` id crosses as a Reliable one, but the client's world does
+not get the value. The value goes to the `OnReplicate` hook of the id, and
+the hook gives back the value to set, or nil to set nothing. Set the hook on
+the id, the way a hook of jecs is set:
+
+```aly
+import { OnReplicate, Share, component, shared, type World } from '@packages/lattice'
+
+const ct = shared({ Body = component<<Model>>('Body') }, Share.Custom)
+
+--- Gives a client each body only when its root part is there.
+export function wait_for_bodies(world: World) -> ()
+  world:set(ct.Body, OnReplicate, function(_entity, _id, body: Model)
+    return body:WaitForChild('HumanoidRootPart', 10) ~= nil ? body : nil
+  end)
+end
+```
+
+- The hook runs in a thread of its own, so it can wait: for a character, or
+  for an Instance to stream in.
+- A later value, a removal of the id, or a delete of the entity drops the
+  result of a call that still waits.
+- An error in the hook shows as a warning. A `Share.Custom` id with no hook
+  on the client warns too.
+- A tag replicates as Reliable: it has no value to hand over.
+
 ### The entities of the two sides
 
 A client's entity has its own number. replecs keeps the two numbers of each
@@ -800,7 +847,7 @@ Each feature of replecs 0.4.0-rc.5, and the Lattice call for it:
 | `replecs.serdes`, `set_serdes` | `serdes(id, codec)` |
 | `set_preprocessor` | `preprocess(id, preprocessor)` |
 | `set_custom(entity, component)`, `pair(replecs.custom, id)` | `net:identify(entity, component)` |
-| `replecs.custom_handler` | `net:resolve(component, find)` |
+| `replecs.custom_handler` | `net:resolve(component, find)`. For a value, `Share.Custom` and `OnReplicate`. |
 | `create_custom_id`, `register_custom_id`, `set_custom(entity, custom)` | `custom_id(name, handle)`, `net:identify(entity, custom)` |
 | `remove_custom` | `net:unidentify(entity)` |
 | `set_global`, `remove_global`, `handle_global` | `net:global(entity, number)`, `net:unglobal(entity)`, `net:globals(find)` |
@@ -896,8 +943,10 @@ To see the world in jabby, register it with the world applet:
 | `scheduler:on(event, ...)` | Adds phases of the game that run on an event of their own. |
 | `scheduler:start()`, `scheduler:stop()` | Runs the phases on their events, or stops them. `start` replicates the world when the game has shared ids. |
 | `scheduler:step(dt?)`, `scheduler:run(phase, dt?)` | Runs a frame, or one phase, by hand. |
+| `scheduler:wrap(fn)` | Puts each system through `fn(system, phase)`, for a debugger or a profiler. |
 | `shared(ids, share?)` | Marks a table of components and tags as shared, and gives it back. |
-| `Share` | `Reliable`, `Unreliable`, `Once`, `Manual`. |
+| `Share` | `Reliable`, `Unreliable`, `Once`, `Custom`, `Manual`. |
+| `OnReplicate` | The hook of a `Share.Custom` id on a client: `world:set(id, OnReplicate, fn)`. |
 | `replicate(world, interval?, unreliable_interval?)` | Replicates a world, and gives its `Replicator`. The default interval is 1/20 of a second. |
 | `serdes(id, codec)` | Gives a component its code for the buffer, and gives it back. |
 | `preprocess(id, preprocessor)` | Gives a component code that changes its value for the wire, and gives it back. |
