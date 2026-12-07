@@ -2,7 +2,8 @@
   Lattice: a typed ECS for Alloy over jecs. This module sends out the
   public API; each part lives in its own module beside it.
 
-  - world: world, component, tag, pair, targets, and jecs's built-in ids
+  - world: world, component, tag, pair, targets, jecs's built-in ids, and
+    jecs itself
   - query: query, with, without, of
   - scheduler: Phase, system, Scheduler
   - replication: shared, replicate, Replicator, Share, serdes, preprocess,
@@ -23,6 +24,9 @@ export {
   Delete,
   Remove,
   Name,
+  IsA,
+  DontFragment,
+  jecs,
   type World,
   type Entity,
 } from './world'

@@ -71,6 +71,23 @@ import jecs from '../packages/roblox/jecs'
 --- @readonly
 --- The component that holds the name of an id. [world.component] and
 --- [world.tag] set it, jabby shows it, and replecs reads it.
+
+--- @prop IsA Entity
+--- @within world
+--- @readonly
+--- The relationship of a component to its base:
+--- `component<<number>>('FireDamage', pair(IsA, ct.Damage))`. An entity
+--- with the component also matches the base in `has`, `get`, and a query.
+--- A base cannot be a `DontFragment` id.
+
+--- @prop DontFragment Entity
+--- @within world
+--- @readonly
+--- A trait: jecs keeps the id in a pool of its own and not in the tables
+--- of the entities, so an entity that gets it or loses it does not move
+--- to another table. It fits an id that comes and goes often, such as a
+--- status effect: `tag('Stunned', DontFragment)`. A query reads such an
+--- id more slowly.
 export {
   ChildOf,
   Wildcard,
@@ -80,8 +97,17 @@ export {
   Delete,
   Remove,
   Name,
+  IsA,
+  DontFragment,
   pair,
 } from '../packages/roblox/jecs'
+
+--- @prop jecs jecs
+--- @within world
+--- @readonly
+--- The jecs module that Lattice runs on. Each export of jecs that Lattice
+--- does not name is here: `jecs.OnAdd`, `jecs.is_tag`, `jecs.bulk_insert`.
+export { jecs }
 
 --- @within world
 --- A jecs world: entities, their components, and the queries over them.
@@ -186,6 +212,10 @@ namespace WorldTests
   const likes = tag('Likes')
   const married = tag('Married', jecs.Exclusive)
 
+  const damage = component<<number>>('Damage')
+  const fire_damage = component<<number>>('FireDamage', jecs.pair(jecs.IsA, damage))
+  const stunned = component<<number>>('Stunned', jecs.DontFragment)
+
   --- A component holds its value, and a tag holds none.
   public function a_component_holds_a_value_and_a_tag_none() -> ()
     const w = world()
@@ -251,5 +281,29 @@ namespace WorldTests
     world()
 
     $expect(|| tag('Late')):toThrow('before the first world')
+  end
+
+  --- A component with `pair(IsA, base)` also reads as its base.
+  public function a_component_is_also_its_base() -> ()
+    const w = world()
+    const fireball = w:entity()
+    w:set(fireball, fire_damage, 25)
+
+    $assert(w:has(fireball, damage))
+    $assert_eq(w:get(fireball, damage), 25)
+  end
+
+  --- A `DontFragment` id holds its value as any other id does.
+  public function a_dont_fragment_id_holds_its_value() -> ()
+    const w = world()
+    const e = w:entity()
+    w:set(e, position, Vector3.zero)
+    w:set(e, stunned, 3)
+
+    $assert_eq(w:get(e, stunned), 3)
+
+    w:remove(e, stunned)
+    $assert(not w:has(e, stunned))
+    $assert(w:has(e, position))
   end
 end
