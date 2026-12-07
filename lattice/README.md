@@ -20,8 +20,8 @@ A Lattice world is a jecs world. Each jecs method works on it, and jabby takes
 it as it is.
 
 Lattice needs Alloy 0.2.0-rc.7 or later and embr 0.9.1 or later. It depends on
-jecs 0.11 and replecs 0.4, which Ember installs with it. Lattice turns on the
-language flags that it uses for itself, so a game sets no flag.
+jecs 1.0 and replecs 0.4. Lattice turns on the language flags that it uses for
+itself, so a game sets no flag.
 
 ## Learn
 
@@ -39,8 +39,24 @@ Add Lattice to the game's `ember.toml`, then run `embr install`:
 
 ```toml
 [dependencies]
-lattice = { name = "alloy/lattice", version = "^0.4.0" }
+lattice = { name = "alloy/lattice", version = "^0.5.0" }
+jecs = { name = "ukendio/jecs", version = "^1.0.15", index = "wally" }
+replecs = { name = "pepeeltoro41/replecs", version = "0.4.0-rc.5", index = "wally" }
+
+[overrides]
+"replecs.jecs" = "jecs"
+
+[indices]
+wally = "https://github.com/UpliftGames/wally-index"
 ```
+
+The game lists jecs and replecs, and the override, for one reason. replecs
+0.4.0-rc.5 is the newest replecs, and it asks for jecs 0.11. Lattice runs on
+jecs 1.0, so Ember stops a plain install with a dependency conflict. The
+override gives replecs the jecs of the game. The tests of Lattice pass with
+replecs on jecs 1.0.15. When replecs takes jecs 1.0 itself, these lines can
+go. A package that asks for jecs 0.11, such as jabby, needs the same
+override: `"jabby.jecs" = "jecs"`.
 
 Mount the packages folder in `alloy.toml`:
 
@@ -49,9 +65,8 @@ Mount the packages folder in `alloy.toml`:
 packages = ["packages/roblox", "@game/ReplicatedStorage/Packages"]
 ```
 
-A game that also uses jecs itself, for jabby, lists it with the same version,
-`^0.11.0`. Ember then gives Lattice and the game one copy of jecs, and the ids
-of one are the ids of the other.
+Ember gives Lattice, replecs, and the game one copy of jecs, so the ids of one
+are the ids of the others.
 
 ## Quick start
 
@@ -199,6 +214,16 @@ end
   `tag('OwnedBy', pair(OnDeleteTarget, Delete))` deletes each holder when its
   target goes.
 - `Wildcard` works in a query and in `has`, not in `add` or `set`.
+- `component<<number>>('FireDamage', pair(IsA, ct.Damage))` makes a component
+  read as its base too: an entity with `FireDamage` matches `Damage` in `has`,
+  `get`, and a query. A set of the base on such an entity gives it a value of
+  its own for the base.
+- `tag('Stunned', DontFragment)` keeps the id in a pool of its own. An entity
+  that gets it or loses it does not move to another table of jecs, which fits
+  an id that comes and goes often. A query reads such an id more slowly, and
+  it cannot be the base of an `IsA`.
+- `jecs` is the jecs module itself, for each export that Lattice does not
+  name: `jecs.OnAdd`, `jecs.is_tag`, `jecs.bulk_insert`.
 
 ## Systems and phases
 
@@ -879,8 +904,8 @@ works on a Lattice world: `world:set(entity, replecs.networked, player)` is
 values through the pair API names the players that get the entity. `track` and
 `share` read it as each player but those.
 
-Lattice uses replecs 0.4.0-rc.5, the first line of replecs that takes jecs
-0.11.
+Lattice uses replecs 0.4.0-rc.5, which asks for jecs 0.11. Lattice runs it on
+jecs 1.0 through the override that "Install" shows.
 
 ## Plain jecs
 
@@ -973,7 +998,9 @@ To see the world in jabby, register it with the world applet:
 | `net.world`, `net.server`, `net.client` | The world, and the server or the client of replecs. |
 | `replecs` | The replecs module. |
 | `ChildOf`, `Wildcard`, `Name` | jecs's built-in relationship, wildcard, and name component. |
-| `Exclusive`, `OnDelete`, `OnDeleteTarget`, `Delete`, `Remove` | jecs's traits. |
+| `Exclusive`, `OnDelete`, `OnDeleteTarget`, `Delete`, `Remove`, `DontFragment` | jecs's traits. |
+| `IsA` | jecs's relationship of a component to its base. |
+| `jecs` | The jecs module that Lattice runs on, with each export that Lattice does not name. |
 | `World`, `Entity<T>`, `Query<T...>`, `System`, `Replicator`, `Filter`, `To`, `Serdes<T>`, `Preprocessor<T, A>`, `CustomId`, `Context` | The types. |
 
 ## Development

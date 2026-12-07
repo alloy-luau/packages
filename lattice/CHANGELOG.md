@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.5.0
+
+Lattice now runs on jecs 1.0.
+
+- Lattice depends on jecs 1.0.15. replecs 0.4.0-rc.5, the newest replecs,
+  still asks for jecs 0.11, so Ember stops an install with a dependency
+  conflict. A game gets past it with three lines in its own `ember.toml`:
+  jecs and replecs as dependencies, and the override `"replecs.jecs" =
+  "jecs"`. The README shows them under "Install". The tests of Lattice pass
+  with replecs on jecs 1.0.15.
+- `IsA` and `DontFragment`, the two new ids of jecs 1.0. `pair(IsA, base)`
+  on a component makes it read as its base too. `DontFragment` keeps an id
+  in a pool of its own, so an entity that gets it or loses it does not move
+  to another table.
+- `jecs` is the jecs module that Lattice runs on. Each export of jecs that
+  Lattice does not name is there, such as `jecs.OnAdd` and `jecs.is_tag`.
+
 ## 0.4.0
 
 - `Scheduler:wrap(fn)`: puts each system through `fn(system, phase)`, which
