@@ -1,0 +1,799 @@
+--[[
+  Observers of a query. jecs observes one component: `world:added`,
+  `world:changed`, `world:removed`. The observers here watch a whole query,
+  filters and all:
+
+  - `observer` runs when an entity that matches the query gets a value.
+  - `monitor` runs when an entity starts to match, and when it stops.
+  - `query_changed` and `query_monitor` keep those entities in a list
+    that a system reads in its own phase, so the system needs no callback.
+
+    const hurt = query(ct.Health):without(ct.Dead)
+
+    function setup(world: World, _dt: number) -> ()
+      changes = query_changed(hurt:of(world))
+    end
+
+    function bars(world: World, _dt: number) -> ()
+      for entity in changes do ... end
+    end
+
+  The code of `observer` and `monitor` follows the OB module of jecs.
+]]
+
+--- @class observers
+--- Observers of a whole query: an entity gets a value, starts to match,
+--- or stops. Import these from `@packages/lattice`.
+
+import jecs from '../packages/roblox/jecs'
+
+type Entity = jecs.Entity
+type World = jecs.World
+type Archetype = jecs.Archetype
+
+--- @interface Observer
+--- @within observers
+--- What [observers.observer] gives.
+--- .disconnect () -> () -- Stops the observer
+export type Observer = {
+  disconnect: () -> (),
+}
+
+--- @interface Monitor
+--- @within observers
+--- What [observers.monitor] gives. `added` and `removed` each keep one
+--- function, and give the monitor back, so the two calls chain.
+--- .added ((entity: Entity) -> ()) -> Monitor -- Runs when an entity starts to match the query
+--- .removed ((entity: Entity, deleted: boolean?) -> ()) -> Monitor -- Runs when an entity stops. `deleted` is true when the whole entity goes
+--- .disconnect () -> () -- Stops the monitor
+export type Monitor = {
+  added: (run: (entity: Entity) -> ()) -> Monitor,
+  removed: (run: (entity: Entity, deleted: boolean?) -> ()) -> Monitor,
+  disconnect: () -> (),
+}
+
+--- @type Entities typeof(setmetatable({} :: { read: () -> () -> Entity }, {} :: { __iter: (self: unknown) -> () -> Entity }))
+--- @within observers
+--- A list of entities that a `for` loop empties: `for entity in list do`.
+--- `read()` gives the same iterator.
+export type Entities = typeof(
+  setmetatable(
+    {} :: { read: () -> () -> Entity },
+    {} :: { __iter: (self: unknown) -> () -> Entity }
+  )
+)
+
+--- @interface Changes
+--- @within observers
+--- What [observers.query_changed] gives. A `for` loop over it reads each
+--- entity that changed since the last loop.
+--- .read () -> () -> Entity -- The iterator that the `for` loop uses
+--- .empty () -> boolean -- Whether no entity waits
+--- .disconnect () -> () -- Stops the observers
+export type Changes = typeof(
+  setmetatable(
+    {} :: { read: () -> () -> Entity, empty: () -> boolean, disconnect: () -> () },
+    {} :: { __iter: (self: unknown) -> () -> Entity }
+  )
+)
+
+--- @interface Tracker
+--- @within observers
+--- What [observers.query_monitor] gives.
+--- .added Entities -- Each entity that started to match since the last loop
+--- .removed Entities -- Each entity that stopped since the last loop. An entity in it can be gone
+--- .disconnect () -> () -- Stops the monitor
+export type Tracker = {
+  added: Entities,
+  removed: Entities,
+  disconnect: () -> (),
+}
+
+-- What jecs keeps on a query, which its public type does not show.
+type Inner = {
+  world: World,
+  df: boolean?,
+  filter_with: { number },
+  filter_without: { number }?,
+  archetypes_map: { [number]: number },
+  fini: (self: Inner) -> (),
+}
+
+-- A cached query of jecs with the filters of `query`, which only the
+-- observer holds. jecs keeps `archetypes_map` of a cached query up to
+-- date: it has the id of each table that matches.
+@allow(explicit_any)
+local function own_query<T...>(query: jecs.Cached_Query<T...>, what: string) -> Inner
+  const source = (query :: unknown) :: Inner
+  -- jecs types `query` for one id or more. This one gets its ids below.
+  local copy: any = (source.world.query :: any)(source.world)
+  copy.filter_with = table.clone(source.filter_with)
+  copy.filter_without = source.filter_without
+
+  const cached: Inner = copy:cached()
+
+  -- jecs keeps a `DontFragment` id out of the tables, and the observers
+  -- read the tables, so they cannot see such an id come or go.
+  if cached.df then
+    error(`lattice: {what}() cannot watch a query with a DontFragment id`, 3)
+  end
+
+  return cached
+end
+
+-- The id to observe for a term of a query, and whether an id that the
+-- observer gets is that term. An observer of a pair is on its relation,
+-- so it gets each target. The pair functions of jecs take a typed id, and
+-- a term is a bare number, so the calls go through `any`.
+@allow(explicit_any)
+local function term_of(term: number) -> (number, (id: number) -> boolean)
+  const id: any = term
+
+  if not jecs.IS_PAIR(id) then
+    return term, || true
+  end
+
+  const any_target = jecs.ECS_PAIR_SECOND(id) == jecs.Wildcard
+  return jecs.ECS_PAIR_FIRST(id) :: any, |got: number| any_target or got == term
+end
+
+-- The table of jecs that holds `entity` now.
+local function table_of(world: World, entity: Entity) -> Archetype
+  return jecs.record(world, entity).archetype
+end
+
+-- The table that holds `entity` after it loses `id`.
+@allow(explicit_any)
+local function table_without(world: World, entity: Entity, id: number) -> Archetype
+  return jecs.archetype_traverse_remove(world, id :: any, table_of(world, entity))
+end
+
+-- Starts an observer of jecs, `added`, `changed`, or `removed`, and
+-- keeps its stop function. jecs types these by the component. A term is
+-- a bare id, so the call goes through `any`.
+@allow(explicit_any)
+local function listen(
+  stops: { () -> () },
+  world: World,
+  event: 'added' | 'changed' | 'removed',
+  on: number,
+  run: (...any) -> ()
+) -> ()
+  const stop: () -> () = (world :: any)[event](world, on, run)
+  table.insert(stops, stop)
+end
+
+-- Calls each function of `stops`.
+local function stop_each(stops: { () -> () }) -> ()
+  for _, stop in stops do
+    stop()
+  end
+end
+
+--- Runs `run` each time an entity that matches the query gets a value of
+--- one of its components: the first value, and each later `set`. It also
+--- runs when an entity loses an id that the query's `without` names, and
+--- so starts to match. It runs in the middle of the change, so keep `run`
+--- small, or use [observers.query_changed].
+--- @within observers
+--- @param query -- The cached query, such as `hurt:of(world)`
+--- @param run -- Gets the entity
+--- @return Observer -- Its `disconnect` stops the observer
+--- @error string -- When the query has a `DontFragment` id
+export function observer<T...>(
+  query: jecs.Cached_Query<T...>,
+  run: (entity: Entity) -> ()
+) -> Observer
+  const cached = own_query(query, 'observer')
+  const world = cached.world
+  const archetypes = cached.archetypes_map
+  -- The stop of the observer also ends its own query, so the world
+  -- drops what it keeps for the query.
+  const stops: { () -> () } = { || cached:fini() }
+
+  for _, term in cached.filter_with do
+    const on, is_term = term_of(term)
+
+    local function emplaced(entity: Entity, id: number) -> ()
+      if is_term(id) and archetypes[table_of(world, entity).id] then
+        run(entity)
+      end
+    end
+
+    listen(stops, world, 'added', on, emplaced)
+    listen(stops, world, 'changed', on, emplaced)
+  end
+
+  for _, term in cached.filter_without ?? {} do
+    const on, is_term = term_of(term)
+
+    listen(stops, world, 'removed', on, function(entity: Entity, id: number, deleted: boolean?)
+      -- The entity is in its old table still. It matches when the table
+      -- without the id does.
+      if not deleted and is_term(id) and archetypes[table_without(world, entity, id).id] then
+        run(entity)
+      end
+    end)
+  end
+
+  return {
+    disconnect = function()
+      stop_each(stops)
+    end,
+  }
+end
+
+-- What a monitor keeps between the calls of its observers.
+type Watch = {
+  world: World,
+  archetypes: { [number]: number },
+  stops: { () -> () },
+  on_added: ((entity: Entity) -> ())?,
+  on_removed: ((entity: Entity, deleted: boolean?) -> ())?,
+  -- One change of the world can reach two observers: a delete runs
+  -- `removed` for each id of the entity. These two keep the last entity
+  -- and its table, so the second call does nothing.
+  last_entity: Entity?,
+  last_table: Archetype?,
+}
+
+-- Observes a term that the query needs: an entity that gets it can start
+-- to match, and an entity that loses it stops.
+local function watch_term(watch: Watch, term: number) -> ()
+  const on, is_term = term_of(term)
+  const world = watch.world
+  const archetypes = watch.archetypes
+
+  listen(
+    watch.stops,
+    world,
+    'added',
+    on,
+    function(entity: Entity, id: number, _value: unknown, before: Archetype)
+      const run = watch.on_added
+
+      if run == nil or not is_term(id) then
+        return
+      end
+
+      if archetypes[before.id] or not archetypes[table_of(world, entity).id] then
+        watch.last_table = nil
+        watch.last_entity = nil
+      elseif watch.last_table ~= before or watch.last_entity ~= entity then
+        watch.last_table = before
+        watch.last_entity = entity
+        run(entity)
+      end
+    end
+  )
+
+  listen(watch.stops, world, 'removed', on, function(entity: Entity, id: number, deleted: boolean?)
+    const run = watch.on_removed
+
+    if run == nil or not is_term(id) then
+      return
+    end
+
+    const now = table_of(world, entity)
+
+    if archetypes[now.id] and (watch.last_entity ~= entity or watch.last_table ~= now) then
+      watch.last_entity = entity
+      watch.last_table = now
+      run(entity, deleted)
+    end
+  end)
+end
+
+-- Observes a term of the query's `without`: an entity that gets it stops
+-- matching, and an entity that loses it can start.
+@allow(explicit_any)
+local function watch_filter(watch: Watch, term: number) -> ()
+  const on, is_term = term_of(term)
+  const is_pair = jecs.IS_PAIR(term :: any)
+  const world = watch.world
+  const archetypes = watch.archetypes
+
+  listen(
+    watch.stops,
+    world,
+    'added',
+    on,
+    function(entity: Entity, id: number, _value: unknown, before: Archetype)
+      const run = watch.on_removed
+
+      if run == nil or not is_term(id) then
+        return
+      end
+
+      if archetypes[before.id] and not archetypes[table_of(world, entity).id] then
+        if is_pair then
+          watch.last_table = nil
+        end
+
+        run(entity)
+      end
+    end
+  )
+
+  listen(watch.stops, world, 'removed', on, function(entity: Entity, id: number, deleted: boolean?)
+    const run = watch.on_added
+
+    if deleted or run == nil or not is_term(id) then
+      return
+    end
+
+    const now = table_of(world, entity)
+
+    if is_pair and watch.last_table == now then
+      return
+    end
+
+    if archetypes[table_without(world, entity, id).id] then
+      if is_pair then
+        watch.last_table = now
+      end
+
+      run(entity)
+    end
+  end)
+end
+
+--- Watches the entities that start to match a query, and the ones that
+--- stop. `monitor(q).added(fn).removed(fn)` sets the two functions. Each
+--- runs in the middle of the change, so keep it small, or use
+--- [observers.query_monitor]. `removed` runs before the entity loses the
+--- component, so `get` reads it still.
+--- @within observers
+--- @param query -- The cached query, such as `hurt:of(world)`
+--- @return Monitor -- Its `added` and `removed` take the functions, and `disconnect` stops it
+--- @error string -- When the query has a `DontFragment` id
+export function monitor<T...>(query: jecs.Cached_Query<T...>) -> Monitor
+  const cached = own_query(query, 'monitor')
+  local watch: Watch = {
+    world = cached.world,
+    archetypes = cached.archetypes_map,
+    stops = { || cached:fini() },
+    on_added = nil,
+    on_removed = nil,
+    last_entity = nil,
+    last_table = nil,
+  }
+
+  for _, term in cached.filter_with do
+    watch_term(watch, term)
+  end
+
+  for _, term in cached.filter_without ?? {} do
+    watch_filter(watch, term)
+  end
+
+  local handle: Monitor
+
+  local function added(run: (entity: Entity) -> ()) -> Monitor
+    watch.on_added = run
+    return handle
+  end
+
+  local function removed(run: (entity: Entity, deleted: boolean?) -> ()) -> Monitor
+    watch.on_removed = run
+    return handle
+  end
+
+  local function disconnect() -> ()
+    stop_each(watch.stops)
+  end
+
+  handle = { added = added, removed = removed, disconnect = disconnect }
+  return handle
+end
+
+-- A set of entities in the order they came, which a read empties. A
+-- remove fills the gap with the last entity, so it moves no other one.
+struct Pending
+  list: { Entity } = {}
+  index: { [Entity]: number } = {}
+end
+
+impl Pending
+  -- Adds the entity. It gives false for an entity that waits already.
+  function push(self, entity: Entity) -> boolean
+    if self.index[entity] ~= nil then
+      return false
+    end
+
+    table.insert(self.list, entity)
+    self.index[entity] = #self.list
+    return true
+  end
+
+  -- Takes the entity out. It gives false for an entity that does not wait.
+  function drop(self, entity: Entity) -> boolean
+    const at = self.index[entity] ?? return false
+    const last = table.remove(self.list)
+
+    if last ~= nil and last ~= entity then
+      self.list[at] = last
+      self.index[last] = at
+    end
+
+    self.index[entity] = nil
+    return true
+  end
+
+  -- An iterator over the entities that wait. The set is empty after the
+  -- call, so an entity that comes in the middle of the loop waits for
+  -- the next one.
+  @allow(explicit_any)
+  function drain(self) -> () -> Entity
+    const now = self.list
+    local row = #now
+    self.list = {}
+    self.index = {}
+
+    return function() -> Entity
+      -- A nil ends the loop. The type has no nil, so the loop variable
+      -- is an Entity.
+      if row == 0 then
+        return nil :: any
+      end
+
+      const entity = now[row]
+      row -= 1
+      return entity
+    end
+  end
+end
+
+--- Keeps each entity of a query that got a value: the first value, and
+--- each later `set`. A `for` loop over the result reads them and empties
+--- the list, so a system sees each change one time, in its own phase:
+--- `for entity in changes do`. An entity that changes two times between
+--- two loops is in the list one time. An entity that stops matching the
+--- query leaves the list.
+--- @within observers
+--- @param query -- The cached query, such as `hurt:of(world)`
+--- @return Changes -- The list. Its `disconnect` stops the observers
+--- @error string -- When the query has a `DontFragment` id
+export function query_changed<T...>(query: jecs.Cached_Query<T...>) -> Changes
+  const pending = new Pending {}
+  const changed = observer(query, function(entity)
+    pending:push(entity)
+  end)
+  const gone = monitor(query).removed(function(entity)
+    pending:drop(entity)
+  end)
+  const read = || pending:drain()
+
+  return setmetatable({
+    read = read,
+    empty = || #pending.list == 0,
+    disconnect = function()
+      changed.disconnect()
+      gone.disconnect()
+    end,
+  }, { __iter = read })
+end
+
+--- Keeps each entity that started to match a query, and each one that
+--- stopped. A `for` loop over `added` or `removed` reads the list and
+--- empties it: `for entity in tracker.added do`. An entity that starts and
+--- stops between two loops is in no list.
+--- @within observers
+--- @param query -- The cached query, such as `hurt:of(world)`
+--- @return Tracker -- The two lists. Its `disconnect` stops the monitor
+--- @error string -- When the query has a `DontFragment` id
+export function query_monitor<T...>(query: jecs.Cached_Query<T...>) -> Tracker
+  const came = new Pending {}
+  const left = new Pending {}
+
+  const watch = monitor(query)
+    .added(function(entity)
+      if not left:drop(entity) then
+        came:push(entity)
+      end
+    end)
+    .removed(function(entity)
+      if not came:drop(entity) then
+        left:push(entity)
+      end
+    end)
+
+  -- A list that a `for` loop empties.
+  local function entities(pending: Pending) -> Entities
+    const read = || pending:drain()
+    return setmetatable({ read = read }, { __iter = read })
+  end
+
+  return { added = entities(came), removed = entities(left), disconnect = watch.disconnect }
+end
+
+@test
+namespace ObserversTests
+  import { query } from './query'
+  import { component, tag, world } from './world'
+
+  const health = component<<number>>('Health')
+  const armor = component<<number>>('Armor')
+  const dead = tag('Dead')
+  const likes = tag('Likes')
+  const stunned = tag('Stunned', jecs.DontFragment)
+
+  const alive = query(health):without(dead)
+  const armored = query(health, armor)
+
+  -- The entities of a loop over a list, in a new list.
+  private function drained(list: Entities | Changes) -> { Entity }
+    const found: { Entity } = {}
+
+    for entity in list do
+      table.insert(found, entity)
+    end
+
+    return found
+  end
+
+  --- An observer runs for the first value and for each later one.
+  public function an_observer_sees_each_value() -> ()
+    const w = world()
+    const seen: { Entity } = {}
+    observer(armored:of(w), |entity| table.insert(seen, entity))
+
+    const e = w:entity()
+    w:set(e, health, 10)
+    $assert_eq(#seen, 0)
+
+    w:set(e, armor, 5)
+    $assert_eq(#seen, 1)
+
+    w:set(e, health, 8)
+    $assert_eq(#seen, 2)
+    $assert_eq(seen[2], e)
+  end
+
+  --- An observer skips an entity that the query's filter drops, and runs
+  --- when the entity loses the id of the filter.
+  public function an_observer_reads_the_filter() -> ()
+    const w = world()
+    local runs = 0
+    observer(alive:of(w), function(_entity)
+      runs += 1
+    end)
+
+    const e = w:entity()
+    w:add(e, dead)
+    w:set(e, health, 10)
+    $assert_eq(runs, 0)
+
+    w:remove(e, dead)
+    $assert_eq(runs, 1)
+
+    w:set(e, health, 9)
+    $assert_eq(runs, 2)
+  end
+
+  --- An observer of a pair runs for its own target only.
+  public function an_observer_of_a_pair_reads_its_target() -> ()
+    const w = world()
+    const bob = w:entity()
+    const eve = w:entity()
+    local runs = 0
+    observer(query(jecs.pair(likes, bob)):of(w), function(_entity)
+      runs += 1
+    end)
+
+    const e = w:entity()
+    w:add(e, jecs.pair(likes, bob))
+    $assert_eq(runs, 1)
+
+    w:add(e, jecs.pair(likes, eve))
+    $assert_eq(runs, 1)
+  end
+
+  --- disconnect stops an observer.
+  public function an_observer_stops() -> ()
+    const w = world()
+    local runs = 0
+    const watch = observer(query(health):of(w), function(_entity)
+      runs += 1
+    end)
+
+    const e = w:entity()
+    w:set(e, health, 1)
+    watch.disconnect()
+    w:set(e, health, 2)
+    $assert_eq(runs, 1)
+  end
+
+  --- A monitor runs when an entity starts to match, and when it stops.
+  public function a_monitor_sees_the_start_and_the_stop() -> ()
+    const w = world()
+    local came = 0
+    local went = 0
+
+    monitor(armored:of(w))
+      .added(function(_entity)
+        came += 1
+      end)
+      .removed(function(_entity)
+        went += 1
+      end)
+
+    const e = w:entity()
+    w:set(e, health, 10)
+    $assert_eq(came, 0)
+
+    w:set(e, armor, 5)
+    $assert_eq(came, 1)
+
+    -- A later value is no start.
+    w:set(e, armor, 6)
+    $assert_eq(came, 1)
+
+    w:remove(e, armor)
+    $assert_eq(went, 1)
+
+    w:set(e, armor, 1)
+    $assert_eq(came, 2)
+  end
+
+  --- A delete runs `removed` one time, with `deleted` true.
+  public function a_delete_is_one_stop() -> ()
+    const w = world()
+    const went: { boolean? } = {}
+
+    monitor(armored:of(w)).removed(function(entity, deleted)
+      $assert_eq(w:get(entity, health), 10)
+      table.insert(went, deleted)
+    end)
+
+    const e = w:entity()
+    w:set(e, health, 10)
+    w:set(e, armor, 5)
+    w:delete(e)
+
+    $assert_eq(#went, 1)
+    $assert_eq(went[1], true)
+  end
+
+  --- An id of `without` stops the match when it comes, and starts it
+  --- when it goes.
+  public function a_monitor_reads_the_filter() -> ()
+    const w = world()
+    local came = 0
+    local went = 0
+
+    monitor(alive:of(w))
+      .added(function(_entity)
+        came += 1
+      end)
+      .removed(function(_entity)
+        went += 1
+      end)
+
+    const e = w:entity()
+    w:set(e, health, 10)
+    $assert_eq(came, 1)
+
+    w:add(e, dead)
+    $assert_eq(went, 1)
+
+    w:remove(e, dead)
+    $assert_eq(came, 2)
+    $assert_eq(went, 1)
+  end
+
+  --- A monitor sees an entity that was in the world before it.
+  public function a_monitor_knows_the_tables_before_it() -> ()
+    const w = world()
+    const e = w:entity()
+    w:set(e, health, 10)
+
+    local went = 0
+    monitor(query(health):of(w)).removed(function(_entity)
+      went += 1
+    end)
+
+    w:remove(e, health)
+    $assert_eq(went, 1)
+  end
+
+  --- query_changed gives each entity one time, then starts again.
+  public function changes_empty_at_a_read() -> ()
+    const w = world()
+    const changes = query_changed(query(health):of(w))
+    $assert(changes.empty())
+
+    const a = w:entity()
+    const b = w:entity()
+    w:set(a, health, 1)
+    w:set(a, health, 2)
+    w:set(b, health, 1)
+    $assert(not changes.empty())
+
+    const found = drained(changes)
+    $assert_eq(#found, 2)
+    $assert(table.find(found, a) ~= nil and table.find(found, b) ~= nil)
+    $assert_eq(#drained(changes), 0)
+
+    w:set(b, health, 5)
+    $assert_eq(drained(changes)[1], b)
+  end
+
+  --- An entity that stops matching leaves the list of query_changed.
+  public function changes_drop_an_entity_that_stops() -> ()
+    const w = world()
+    const changes = query_changed(query(health):of(w))
+
+    const gone = w:entity()
+    const kept = w:entity()
+    w:set(gone, health, 1)
+    w:set(kept, health, 1)
+    w:delete(gone)
+
+    const found = drained(changes)
+    $assert_eq(#found, 1)
+    $assert_eq(found[1], kept)
+
+    changes.disconnect()
+    w:set(kept, health, 2)
+    $assert(changes.empty())
+  end
+
+  --- query_monitor lists the entities that came and the ones that left.
+  public function a_tracker_lists_both_sides() -> ()
+    const w = world()
+    const tracker = query_monitor(alive:of(w))
+
+    const a = w:entity()
+    const b = w:entity()
+    w:set(a, health, 1)
+    w:set(b, health, 1)
+
+    const came = drained(tracker.added)
+    $assert_eq(#came, 2)
+    $assert_eq(#drained(tracker.added), 0)
+    $assert_eq(#drained(tracker.removed), 0)
+
+    w:add(a, dead)
+    w:delete(b)
+
+    const left = drained(tracker.removed)
+    $assert_eq(#left, 2)
+    $assert(table.find(left, a) ~= nil and table.find(left, b) ~= nil)
+  end
+
+  --- An entity that comes and goes between two reads is in no list.
+  public function a_tracker_cancels_a_short_visit() -> ()
+    const w = world()
+    const tracker = query_monitor(alive:of(w))
+
+    const e = w:entity()
+    w:set(e, health, 1)
+    w:remove(e, health)
+
+    $assert_eq(#drained(tracker.added), 0)
+    $assert_eq(#drained(tracker.removed), 0)
+
+    -- It left and came back: no list has it either.
+    w:set(e, health, 1)
+    drained(tracker.added)
+    w:add(e, dead)
+    w:remove(e, dead)
+    $assert_eq(#drained(tracker.added), 0)
+    $assert_eq(#drained(tracker.removed), 0)
+
+    tracker.disconnect()
+    w:delete(e)
+    $assert_eq(#drained(tracker.removed), 0)
+  end
+
+  --- A query with a DontFragment id stops with an error.
+  public function a_dont_fragment_query_stops() -> ()
+    const w = world()
+
+    $expect(|| monitor(query(health):with(stunned):of(w))):toThrow('DontFragment')
+    $expect(function()
+      observer(query(health):without(stunned):of(w), function(_entity) end)
+    end):toThrow('DontFragment')
+  end
+end

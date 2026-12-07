@@ -1,0 +1,312 @@
+--[[
+  Small tools for a query and for a system: count a query, list it, read
+  its first entity or a random one, and run a block at an interval.
+
+    const enemies = query(ct.Enemy, ct.Health)
+
+    function spawner(world: World, _dt: number) -> ()
+      if query_count(enemies:of(world)) < 10 then ... end
+    end
+
+  Each tool takes the cached query of a world, which `of(world)` gives.
+  A query of plain jecs fits after its `cached()` call.
+]]
+
+--- @class tools
+--- Small tools for a query and for a system.
+--- Import these from `@packages/lattice`.
+
+import jecs from '../packages/roblox/jecs'
+
+type Entity = jecs.Entity
+
+-- What jecs keeps on a query, which its public type does not show.
+type Inner = {
+  ids: { number },
+  df: boolean?,
+  archetypes: (self: Inner) -> { jecs.Archetype },
+  iter: (self: Inner) -> () -> ...unknown,
+}
+
+-- The archetypes of a query, or nil for a query with a `DontFragment`
+-- id. jecs keeps such an id out of the archetypes, so a tool must walk
+-- that query.
+local function tables_of(query: Inner) -> { jecs.Archetype }?
+  const archetypes = query:archetypes()
+  return query.df ? nil : archetypes
+end
+
+--- The number of entities that a query matches. It adds the sizes of the
+--- tables of jecs, so it walks no entity.
+--- @within tools
+--- @param query -- The cached query, such as `enemies:of(world)`
+--- @return number -- The number of entities
+export function query_count<T...>(query: jecs.Cached_Query<T...>) -> number
+  const inner = (query :: unknown) :: Inner
+  local count = 0
+
+  if const archetypes = tables_of(inner) then
+    for _, archetype in archetypes do
+      count += #archetype.entities
+    end
+  else
+    for _ in inner:iter() do
+      count += 1
+    end
+  end
+
+  return count
+end
+
+--- Each entity that a query matches, in a new list. It copies the lists
+--- of the tables of jecs, so it reads no component.
+--- @within tools
+--- @param query -- The cached query, such as `enemies:of(world)`
+--- @return { Entity } -- The entities. The list is empty when the query matches none
+export function query_entities<T...>(query: jecs.Cached_Query<T...>) -> { Entity }
+  const inner = (query :: unknown) :: Inner
+  const entities: { Entity } = {}
+
+  if const archetypes = tables_of(inner) then
+    for _, archetype in archetypes do
+      table.move(archetype.entities, 1, #archetype.entities, #entities + 1, entities)
+    end
+  else
+    for entity in inner:iter() do
+      table.insert(entities, entity :: Entity)
+    end
+  end
+
+  return entities
+end
+
+--- The first entity of a query and its values, or the first one for
+--- which `test` gives true. It gives nil when no entity fits.
+--- @within tools
+--- @param query -- The cached query, such as `enemies:of(world)`
+--- @param test -- Gets an entity and its values, and gives true to take it
+--- @return (Entity?, T...) -- The entity and its values, or nil
+@allow(explicit_any)
+export function query_first<T...>(
+  query: jecs.Cached_Query<T...>,
+  test: ((Entity, T...) -> boolean)?
+) -> (Entity?, T...)
+  -- The values go through `any`: a type pack does not fit in a table.
+  const next: () -> ...any = (query :: any):iter()
+
+  if test == nil then
+    return next()
+  end
+
+  while true do
+    const found = table.pack(next())
+
+    if found[1] == nil then
+      return nil :: any
+    end
+
+    if (test :: any)(table.unpack(found, 1, found.n)) then
+      return table.unpack(found, 1, found.n)
+    end
+  end
+end
+
+--- A random entity of a query and its values. Each entity has the same
+--- chance. It gives nil when the query matches no entity.
+--- @within tools
+--- @param query -- The cached query, such as `enemies:of(world)`
+--- @return (Entity?, T...) -- The entity and its values, or nil
+@allow(explicit_any)
+export function query_random<T...>(query: jecs.Cached_Query<T...>) -> (Entity?, T...)
+  const inner = (query :: unknown) :: Inner
+  const count = query_count(query)
+
+  if count == 0 then
+    return nil :: any
+  end
+
+  local left = math.random(1, count)
+
+  if const archetypes = tables_of(inner) then
+    for _, archetype in archetypes do
+      const size = #archetype.entities
+
+      if left <= size then
+        -- The values go through `any`: a type pack does not fit in a table.
+        const columns: any = archetype.columns_map
+        local values: { any } = {}
+
+        for i, id in inner.ids do
+          -- The column of a tag is empty, so a tag reads as nil.
+          values[i] = columns[id][left]
+        end
+
+        return archetype.entities[left], table.unpack(values, 1, #inner.ids)
+      end
+
+      left -= size
+    end
+  end
+
+  -- A query with a `DontFragment` id: walk to the entity.
+  const next: () -> ...any = inner:iter()
+
+  for _ = 2, left do
+    next()
+  end
+
+  return next()
+end
+
+--- A function that gives true one time for each `seconds` that pass, and
+--- false at each other call. A system calls it each frame to do work at
+--- a slower rate. The time starts at the first call, which gives false.
+--- @within tools
+--- @param seconds -- The time between two calls that give true
+--- @return () -> boolean -- The function. Each call reads the clock
+export function interval(seconds: number) -> () -> boolean
+  local last: number? = nil
+
+  return function() -> boolean
+    const now = os.clock()
+    const since = last ?? now
+    last ??= now
+
+    if now - since > seconds then
+      last = now
+      return true
+    end
+
+    return false
+  end
+end
+
+@test
+namespace ToolsTests
+  import { query } from './query'
+  import { component, tag, world } from './world'
+
+  const position = component<<number>>('Position')
+  const speed = component<<number>>('Speed')
+  const enemy = tag('Enemy')
+  const stunned = tag('Stunned', jecs.DontFragment)
+
+  const moving = query(position, speed)
+  const dazed = query(position):with(stunned)
+
+  -- A world with three movers, one of them an enemy, and a still entity.
+  private function crowd() -> (jecs.World, { Entity })
+    const w = world()
+    const made: { Entity } = {}
+
+    for i = 1, 3 do
+      const e = w:entity()
+      w:set(e, position, i)
+      w:set(e, speed, i * 10)
+      table.insert(made, e)
+    end
+
+    w:add(made[3], enemy)
+    w:set(w:entity(), position, 99)
+    return w, made
+  end
+
+  --- query_count counts each table of the query.
+  public function count_adds_each_table() -> ()
+    const w, made = crowd()
+
+    $assert_eq(query_count(moving:of(w)), 3)
+    $assert_eq(query_count(query(position):of(w)), 4)
+    $assert_eq(query_count(query(position):with(enemy):of(w)), 1)
+
+    w:delete(made[1])
+    $assert_eq(query_count(moving:of(w)), 2)
+    $assert_eq(query_count(query(enemy):of(world())), 0)
+  end
+
+  --- query_entities lists each entity one time.
+  public function entities_lists_each_entity() -> ()
+    const w, made = crowd()
+    const found = query_entities(moving:of(w))
+
+    $assert_eq(#found, 3)
+
+    for _, e in made do
+      $assert(table.find(found, e) ~= nil)
+    end
+  end
+
+  --- query_first gives an entity with its values, and a test picks one.
+  public function first_gives_the_values() -> ()
+    const w, made = crowd()
+
+    const any_entity, any_position = query_first(moving:of(w))
+    $assert(any_entity ~= nil and table.find(made, any_entity) ~= nil)
+    $assert(any_position ~= nil)
+
+    const fast, p, s = query_first(moving:of(w), |_entity, _p, s| s >= 30)
+    $assert_eq(fast, made[3])
+    $assert_eq(p, 3)
+    $assert_eq(s, 30)
+
+    $assert_eq(query_first(moving:of(w), |_entity, _p, s| s > 1000), nil)
+    $assert_eq(query_first(moving:of(world())), nil)
+  end
+
+  --- query_random gives an entity of the query, with its own values.
+  public function random_gives_a_match_with_its_values() -> ()
+    const w, made = crowd()
+    local seen: { [Entity]: boolean } = {}
+
+    for _ = 1, 200 do
+      const entity, p, s = query_random(moving:of(w))
+      const index = table.find(made, entity :: Entity)
+      $assert(index ~= nil)
+      $assert_eq(p, index)
+      $assert_eq(s, (index :: number) * 10)
+      seen[entity :: Entity] = true
+    end
+
+    for _, e in made do
+      $assert(seen[e])
+    end
+
+    $assert_eq(query_random(moving:of(world())), nil)
+  end
+
+  --- A tag in a query reads as nil in query_random.
+  public function random_reads_a_tag_as_nil() -> ()
+    const w, made = crowd()
+    const entity, mark, p = query_random(query(enemy, position):of(w))
+
+    $assert_eq(entity, made[3])
+    $assert_eq(mark, nil)
+    $assert_eq(p, 3)
+  end
+
+  --- A query with a DontFragment id counts only the entities that hold it.
+  public function a_dont_fragment_query_walks() -> ()
+    const w, made = crowd()
+    w:add(made[2], stunned)
+
+    $assert_eq(query_count(dazed:of(w)), 1)
+    $assert_eq(query_entities(dazed:of(w))[1], made[2])
+    $assert_eq(#query_entities(dazed:of(w)), 1)
+
+    const entity, p = query_random(dazed:of(w))
+    $assert_eq(entity, made[2])
+    $assert_eq(p, 2)
+    $assert_eq(query_first(dazed:of(w)), made[2])
+  end
+
+  --- interval gives true one time for each span that passes.
+  public function interval_waits_for_its_time() -> ()
+    const never = interval(60)
+    $assert(not never())
+    $assert(not never())
+
+    const always = interval(-1)
+    $assert(always())
+    $assert(always())
+  end
+end

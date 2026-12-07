@@ -15,6 +15,7 @@
 --- Import these from `@packages/lattice`.
 
 import jecs from '../packages/roblox/jecs'
+import { bind } from './ref'
 
 --- @function pair
 --- @within world
@@ -175,14 +176,18 @@ export function tag(name: string?, ...: Id) -> Entity
   return register(jecs.tag(), name, { ... })
 end
 
---- A new world. It knows each component and tag made before it. Pass
---- `true` for jecs's debug world, which checks each call and is slower.
+--- A new world. It knows each component and tag made before it, and
+--- [ref.ref] reads it from now on. Pass `true` for jecs's debug world,
+--- which checks each call and is slower.
 --- @within world
 --- @param debug -- `true` for the debug world of jecs
 --- @return World -- The new world
 export function world(debug: boolean?) -> World
   closed = true
-  return jecs.world(debug)
+  const made = jecs.world(debug)
+  -- `ref` reads the newest world, so a game with one world sets nothing.
+  bind(made)
+  return made
 end
 
 --- Each target of `relation` on `entity`, in the order jecs keeps them:

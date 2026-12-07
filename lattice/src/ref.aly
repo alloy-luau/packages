@@ -1,0 +1,238 @@
+--[[
+  One entity for each key. A key is any value that the game has already:
+  a Player, a Model, a string. `ref(key)` gives the entity of the key, and
+  makes it on the first call:
+
+    const entity = ref(player, function(e)
+      world:set(e, ct.Health, 100)
+    end)
+
+  A game has one world, so `ref` takes none: it reads the world of the
+  last `world()` call. `ref.world(w)` picks another one, as a test does.
+  Each world keeps its own keys.
+]]
+
+--- @class ref
+--- One entity for each key, such as a Player or a Model.
+--- Import `ref` from `@packages/lattice`.
+
+import jecs from '../packages/roblox/jecs'
+
+type World = jecs.World
+type Entity = jecs.Entity
+
+--- @type Init (entity: Entity) -> ()
+--- @within ref
+--- Gives a new entity its first components. `ref` calls it one time, when
+--- it makes the entity of a key.
+export type Init = (entity: Entity) -> ()
+
+-- The keys of each world. Weak on the world: a world that goes takes its
+-- keys with it. A key stays until `ref.delete`, so that an Instance that
+-- no code holds keeps its entity.
+local keys: { [World]: { [unknown]: Entity } } = setmetatable({}, { __mode = 'k' })
+
+-- The world that `ref` reads.
+local current: World? = nil
+
+-- The world that `ref` reads, or an error when no world exists.
+local function bound() -> World
+  return current ?? error('lattice: ref() needs a world; call world() first', 3)
+end
+
+-- The keys of `world`.
+local function keys_of(world: World) -> { [unknown]: Entity }
+  local of_world = keys[world]
+
+  if of_world == nil then
+    of_world = {}
+    keys[world] = of_world
+  end
+
+  return of_world
+end
+
+--- @within ref
+--- @private
+--- Makes `world` the world that `ref` reads. `world()` calls it.
+export function bind(world: World) -> ()
+  current = world
+end
+
+--- @function find
+--- @within ref
+--- The entity of `key`, or nil when the key has none. It makes no entity.
+--- @param key unknown -- The key to look up
+--- @return Entity? -- The entity, or nil when the key has none or its entity is gone
+local function find(key: unknown) -> Entity?
+  if key == nil then
+    return nil
+  end
+
+  const world = bound()
+  local of_world = keys_of(world)
+  const entity = of_world[key]
+
+  -- jecs can give the number of a deleted entity to a new one, so a key
+  -- must not keep an entity that is gone.
+  if entity ~= nil and not world:contains(entity) then
+    of_world[key] = nil
+    return nil
+  end
+
+  return entity
+end
+
+--- @function get
+--- @within ref
+--- The entity of `key`. The first call for a key makes the entity and
+--- passes it to `init`. A key whose entity is gone gets a new one. A nil
+--- key gives a new entity at each call. `ref(key, init)` is the same call.
+--- @param key unknown -- The key, such as a Player. Nil gives a new entity
+--- @param init Init? -- Gives a new entity its first components
+--- @return Entity -- The entity of the key
+--- @error string -- When no world exists
+local function get(key: unknown, init: Init?) -> Entity
+  if const found = find(key) then
+    return found
+  end
+
+  const world = bound()
+  local of_world = keys_of(world)
+  const entity = world:entity()
+
+  if key ~= nil then
+    of_world[key] = entity
+  end
+
+  if init ~= nil then
+    init(entity)
+  end
+
+  return entity
+end
+
+--- @function set
+--- @within ref
+--- Makes `key` stand for `entity`, which the game made by itself.
+--- @param key unknown -- The key
+--- @param entity Entity -- The entity that the key gives from now on
+local function set(key: unknown, entity: Entity) -> ()
+  local of_world = keys_of(bound())
+  of_world[key] = entity
+end
+
+--- @function delete
+--- @within ref
+--- Forgets `key`. The entity stays in the world: delete it with
+--- `world:delete`. Call this when the key goes, such as a Player who
+--- leaves, so that the table of keys does not grow.
+--- @param key unknown -- The key to forget
+local function delete(key: unknown) -> ()
+  if key ~= nil then
+    local of_world = keys_of(bound())
+    of_world[key] = nil
+  end
+end
+
+type Methods = {
+  get: (key: unknown, init: Init?) -> Entity,
+  find: (key: unknown) -> Entity?,
+  set: (key: unknown, entity: Entity) -> (),
+  delete: (key: unknown) -> (),
+  world: (world: World) -> (),
+}
+
+--- @prop ref Ref
+--- @within ref
+--- `ref(key, init?)` gives the entity of a key. Its fields are `get`,
+--- `find`, `set`, `delete`, and `world`, which picks the world to read.
+export const ref = setmetatable(
+  { get = get, find = find, set = set, delete = delete, world = bind } :: Methods,
+  { __call = |_self: unknown, key: unknown, init: Init?| get(key, init) }
+)
+
+@test
+namespace RefTests
+  const health = jecs.component<<number>>()
+
+  --- A key gives one entity, and `init` runs one time.
+  public function a_key_gives_one_entity() -> ()
+    const w = jecs.world()
+    ref.world(w)
+    local made = 0
+
+    const first = ref('hero', function(entity)
+      made += 1
+      w:set(entity, health, 10)
+    end)
+    const second = ref('hero', function(_entity)
+      made += 1
+    end)
+
+    $assert_eq(first, second)
+    $assert_eq(made, 1)
+    $assert_eq(w:get(first, health), 10)
+    $assert_eq(ref.get('hero'), first)
+    $assert(ref('other') ~= first)
+  end
+
+  --- A nil key gives a new entity at each call.
+  public function a_nil_key_gives_a_new_entity() -> ()
+    ref.world(jecs.world())
+
+    $assert(ref(nil) ~= ref(nil))
+    $assert_eq(ref.find(nil), nil)
+  end
+
+  --- find makes no entity, set ties a key, and delete forgets it.
+  public function find_set_and_delete() -> ()
+    const w = jecs.world()
+    ref.world(w)
+    $assert_eq(ref.find('door'), nil)
+
+    const door = w:entity()
+    ref.set('door', door)
+    $assert_eq(ref.find('door'), door)
+    $assert_eq(ref('door'), door)
+
+    ref.delete('door')
+    $assert_eq(ref.find('door'), nil)
+    $assert(w:contains(door))
+  end
+
+  --- A key whose entity is gone gets a new entity.
+  public function a_dead_entity_is_not_kept() -> ()
+    const w = jecs.world()
+    ref.world(w)
+
+    const old = ref('ghost')
+    w:delete(old)
+    -- jecs gives the number of the deleted entity to this one.
+    const reused = w:entity()
+    $assert_eq(ref.find('ghost'), nil)
+
+    const fresh = ref('ghost')
+    $assert(w:contains(fresh))
+    $assert(fresh ~= reused)
+    $assert_eq(ref.find('ghost'), fresh)
+  end
+
+  --- Each world keeps its own keys.
+  public function each_world_has_its_keys() -> ()
+    const a = jecs.world()
+    const b = jecs.world()
+
+    ref.world(a)
+    const in_a = ref('key')
+    a:set(in_a, health, 1)
+
+    ref.world(b)
+    $assert_eq(ref.find('key'), nil)
+    const in_b = ref('key')
+    $assert(not b:has(in_b, health))
+
+    ref.world(a)
+    $assert_eq(ref.find('key'), in_a)
+  end
+end
