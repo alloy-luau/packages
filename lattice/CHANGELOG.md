@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.6.0
+
+Lattice gets `ref` and the tools of jecs-utils, so a game needs no jecs-utils
+beside it.
+
+- `ref(key, init?)` gives one entity for each key, such as a Player or a
+  Model. The first call makes the entity and runs `init`. `ref.find`,
+  `ref.set`, and `ref.delete` read a key, tie it, and forget it. `ref` reads
+  the world of the last `world()` call, and `ref.world(w)` picks another. A key
+  whose entity is gone gets a new entity.
+- `query_count`, `query_entities`, `query_first`, and `query_random` read the
+  cached query that `of(world)` gives. `interval(seconds)` gives a function
+  that gives true one time for each `seconds` that pass.
+- `observer` and `monitor` watch a whole query. `observer` runs when an entity
+  of the query gets a value. `monitor` runs when an entity starts to match,
+  and when it stops. Their code follows the OB module of jecs 1.0.15.
+- `query_changed` and `query_monitor` keep those entities in a list that a
+  `for` loop empties, so a system reads them in its own phase.
+- The query tools walk a query with a `DontFragment` id. The observers stop
+  with an error for such a query, since they read the tables of jecs.
+
+Two parts of jecs-utils are not here. `collect` is in the language:
+`Signal.collect`. `is_a` is `IsA` of jecs 1.0, which Lattice has since 0.5.0.
+
 ## 0.5.0
 
 Lattice now runs on jecs 1.0.

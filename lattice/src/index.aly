@@ -5,6 +5,9 @@
   - world: world, component, tag, pair, targets, jecs's built-in ids, and
     jecs itself
   - query: query, with, without, of
+  - ref: ref, one entity for each key
+  - tools: query_count, query_entities, query_first, query_random, interval
+  - observers: observer, monitor, query_changed, query_monitor
   - scheduler: Phase, system, Scheduler
   - replication: shared, replicate, Replicator, Share, serdes, preprocess,
     filter, custom_id, OnReplicate, replecs
@@ -30,6 +33,19 @@ export {
   type World,
   type Entity,
 } from './world'
+export { ref } from './ref'
+export { query_count, query_entities, query_first, query_random, interval } from './tools'
+export {
+  observer,
+  monitor,
+  query_changed,
+  query_monitor,
+  type Observer,
+  type Monitor,
+  type Entities,
+  type Changes,
+  type Tracker,
+} from './observers'
 export { query, type Query } from './query'
 export { Phase, system, Scheduler, type System } from './scheduler'
 export {

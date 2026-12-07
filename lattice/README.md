@@ -39,7 +39,7 @@ Add Lattice to the game's `ember.toml`, then run `embr install`:
 
 ```toml
 [dependencies]
-lattice = { name = "alloy/lattice", version = "^0.5.0" }
+lattice = { name = "alloy/lattice", version = "^0.6.0" }
 jecs = { name = "ukendio/jecs", version = "^1.0.15", index = "wally" }
 replecs = { name = "pepeeltoro41/replecs", version = "0.4.0-rc.5", index = "wally" }
 
@@ -139,6 +139,57 @@ A struct component comes back from `get` and from a query as the struct
 itself, so a method call changes it in place. A change in place runs no
 observer. Write it back with `set` to run them.
 
+## Refs
+
+`ref(key)` gives one entity for each key. A key is a value that the game has
+already, such as a Player, a Model, or a string. The first call for a key makes
+the entity, and each later call gives the same one. A game thus needs no table
+of its own from a Player to an entity.
+
+```aly
+import Players from '@game/Players'
+import { component, ref, world, type Entity } from '@packages/lattice'
+
+const ct = {
+  Health = component<<number>>('Health'),
+}
+
+const w = world()
+
+--- The entity of a player, with full health at first.
+local function entity_of(player: Player) -> Entity
+  return ref(player, function(entity)
+    w:set(entity, ct.Health, 100)
+  end)
+end
+
+Players.PlayerAdded:Connect(function(player)
+  print(player, 'is entity', entity_of(player))
+end)
+
+Players.PlayerRemoving:Connect(function(player)
+  if const entity = ref.find(player) then
+    w:delete(entity)
+  end
+
+  ref.delete(player)
+end)
+```
+
+- The second argument runs one time, when `ref` makes the entity. It gives the
+  entity its first components.
+- `ref.find(key)` gives the entity of a key, or nil. It makes no entity.
+- `ref.set(key, entity)` makes a key stand for an entity that the game made.
+- `ref.delete(key)` forgets a key. The entity stays in the world, so delete it
+  with `world:delete`. Call `ref.delete` when the key goes, so that the table of
+  keys does not grow.
+- A key whose entity is gone gets a new entity at the next `ref`. `ref.find`
+  gives nil for it.
+- `ref(nil)` makes a new entity at each call.
+- `ref` takes no world. It reads the world of the last `world()` call, so a game
+  with one world sets nothing. `ref.world(w)` picks another world, as a test
+  does. Each world keeps its own keys.
+
 ## Queries
 
 `query(a, b, ...)` takes one to eight components and needs no world. A system
@@ -189,6 +240,77 @@ Two rules apply to the jecs form:
   one call: `:without(ct.Used, ct.Locked)`.
 - The cache belongs to one world. A system that the scheduler gives a world, or
   a test that makes a new world, needs `query` and `of`.
+
+### Tools for a query
+
+Five small functions do the common work of a system. Each one takes the cached
+query of a world, which `of(world)` gives. A query of plain jecs fits after its
+`cached()` call.
+
+```aly
+import {
+  Phase,
+  component,
+  interval,
+  query,
+  query_count,
+  query_entities,
+  query_first,
+  query_random,
+  system,
+  tag,
+  type World,
+} from '@packages/lattice'
+
+const ct = {
+  Health = component<<number>>('Health'),
+  Enemy = tag('Enemy'),
+  Seen = tag('Seen'),
+}
+
+const enemies = query(ct.Health):with(ct.Enemy)
+const each_second = interval(1)
+
+function report(world: World, _dt: number) -> ()
+  if not each_second() then
+    return
+  end
+
+  print(query_count(enemies:of(world)), 'enemies')
+
+  const weak, health = query_first(enemies:of(world), |_entity, health| health < 10)
+
+  if weak ~= nil then
+    print(weak, 'has', health)
+  end
+
+  const target = query_random(enemies:of(world))
+
+  if target ~= nil then
+    world:set(target, ct.Health, 0)
+  end
+
+  for _, entity in query_entities(enemies:of(world)) do
+    world:add(entity, ct.Seen)
+  end
+end
+
+export default system(report, Phase.Simulation)
+```
+
+- `query_count` gives the number of entities. It adds the sizes of the tables
+  of jecs, so it walks no entity.
+- `query_entities` gives the entities in a new list. A loop over the list can
+  `add` and `remove`, which a loop over the query cannot.
+- `query_first` gives the first entity and its values. With a function, it
+  gives the first entity for which the function gives true. It gives nil when
+  no entity fits.
+- `query_random` gives a random entity and its values, or nil. Each entity has
+  the same chance.
+- `interval(seconds)` gives a function that gives true one time for each
+  `seconds` that pass. The time starts at its first call.
+- A query with a `DontFragment` id works with each of them. `query_count`,
+  `query_entities`, and `query_random` walk such a query, so they are slower.
 
 ## Relationships
 
@@ -367,6 +489,121 @@ place to start them, since it gets the world.
 - jecs's hooks, `world:set(ct.Health, OnAdd, fn)`, take one function of each
   kind for each component. Their type is generic, so an Alloy function with a
   typed value does not fit them. Use the observers.
+
+### Observers of a query
+
+An observer of jecs watches one component. Four functions watch a whole query,
+with its filters. Each one takes the cached query of a world.
+
+`query_changed` and `query_monitor` keep the entities in a list. A system
+reads the list in its own phase, so the game needs no callback:
+
+```aly
+import {
+  Phase,
+  component,
+  query,
+  query_changed,
+  query_monitor,
+  system,
+  tag,
+  type Changes,
+  type Tracker,
+  type World,
+} from '@packages/lattice'
+
+const ct = {
+  Health = component<<number>>('Health'),
+  Dead = tag('Dead'),
+}
+
+const alive = query(ct.Health):without(ct.Dead)
+
+-- The Startup system sets these two before a later phase reads them.
+local changes: Changes
+local tracker: Tracker
+
+function watch(world: World, _dt: number) -> ()
+  changes = query_changed(alive:of(world))
+  tracker = query_monitor(alive:of(world))
+end
+
+function bars(world: World, _dt: number) -> ()
+  for entity in tracker.added do
+    print(entity, 'gets a health bar')
+  end
+
+  for entity in changes do
+    print(entity, 'has', world:get(entity, ct.Health))
+  end
+
+  for entity in tracker.removed do
+    print(entity, 'loses its health bar')
+  end
+end
+
+export default { system(watch, Phase.Startup), system(bars, Phase.PostSimulation) }
+```
+
+- A loop over `query_changed` reads each entity that got a value since the
+  last loop: the first value, and each later `set`. The loop empties the list.
+  An entity that changes two times is in the list one time, and an entity that
+  stops matching leaves it.
+- `query_monitor` gives two lists: `added` has each entity that started to
+  match the query, and `removed` each one that stopped. An entity that starts
+  and stops between two loops is in no list. An entity in `removed` can be
+  gone from the world.
+- `disconnect()` on the result stops the observers.
+
+`observer` and `monitor` run a function in the middle of the change, as the
+observers of jecs do:
+
+```aly
+import {
+  Phase,
+  component,
+  monitor,
+  observer,
+  query,
+  system,
+  tag,
+  type World,
+} from '@packages/lattice'
+
+const ct = {
+  Health = component<<number>>('Health'),
+  Dead = tag('Dead'),
+}
+
+const alive = query(ct.Health):without(ct.Dead)
+
+function watch(world: World, _dt: number) -> ()
+  observer(alive:of(world), function(entity)
+    print(entity, 'got a value of Health')
+  end)
+
+  monitor(alive:of(world))
+    .added(function(entity)
+      print(entity, 'is alive')
+    end)
+    .removed(function(entity, deleted)
+      print(entity, deleted ? 'is gone' : 'is not alive')
+    end)
+end
+
+export default system(watch, Phase.Startup)
+```
+
+- `observer(query, fn)` runs `fn` when an entity that matches the query gets a
+  value of one of its components. It also runs when an entity loses an id of
+  the query's `without`, and so starts to match.
+- `monitor(query)` runs its `added` function when an entity starts to match,
+  and its `removed` function when the entity stops. `removed` runs before the
+  entity loses the component, so `get` still reads it. `deleted` is true when
+  the whole entity goes.
+- Each gives a table with `disconnect()`.
+- None of the four takes a query with a `DontFragment` id. jecs keeps such an
+  id out of its tables, and these observers read the tables.
 
 ## Testing
 
@@ -960,6 +1197,16 @@ To see the world in jabby, register it with the world applet:
 | `query(a, ...)` | A `Query` over one to eight components. |
 | `q:with(...)`, `q:without(...)` | Add filters to a query. |
 | `q:of(world)` | The cached jecs query of one world. |
+| `ref(key, init?)` | The entity of a key, such as a Player. The first call makes it and runs `init`. |
+| `ref.find(key)`, `ref.set(key, entity)`, `ref.delete(key)` | Reads a key and makes no entity, ties a key to an entity, or forgets a key. |
+| `ref.world(world)` | Picks the world that `ref` reads. `world()` does it for a new world. |
+| `query_count(q)`, `query_entities(q)` | The number of entities of a cached query, or the entities in a new list. |
+| `query_first(q, test?)`, `query_random(q)` | The first entity of a cached query, or a random one, with its values. |
+| `interval(seconds)` | A function that gives true one time for each `seconds` that pass. |
+| `observer(q, fn)` | Runs `fn` when an entity of a cached query gets a value. |
+| `monitor(q)` | Runs its `added` and `removed` functions when an entity starts or stops matching. |
+| `query_changed(q)` | A list of the entities that got a value, which a `for` loop empties. |
+| `query_monitor(q)` | The lists `added` and `removed` of the entities that started or stopped matching. |
 | `system(fn, phase)` | Names the phase of a system, and gives it back. |
 | `Phase` | `Startup`, `PreSimulation`, `Simulation`, `PostSimulation`, `Render`. |
 | `new Scheduler(world)` | A scheduler for one world. |
@@ -1001,7 +1248,7 @@ To see the world in jabby, register it with the world applet:
 | `Exclusive`, `OnDelete`, `OnDeleteTarget`, `Delete`, `Remove`, `DontFragment` | jecs's traits. |
 | `IsA` | jecs's relationship of a component to its base. |
 | `jecs` | The jecs module that Lattice runs on, with each export that Lattice does not name. |
-| `World`, `Entity<T>`, `Query<T...>`, `System`, `Replicator`, `Filter`, `To`, `Serdes<T>`, `Preprocessor<T, A>`, `CustomId`, `Context` | The types. |
+| `World`, `Entity<T>`, `Query<T...>`, `Observer`, `Monitor`, `Entities`, `Changes`, `Tracker`, `System`, `Replicator`, `Filter`, `To`, `Serdes<T>`, `Preprocessor<T, A>`, `CustomId`, `Context` | The types. |
 
 ## Development
 
